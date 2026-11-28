@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include <klu.h>
 #include <cs.h>
 #include "jniwrapper.hpp"
@@ -51,10 +52,22 @@ public:
 
     std::string error() const;
 
+    void factor(int* ap, int* ai, double* ax);
+
+    double factorRgrowth(int* ap, int* ai);
+
 public:
     klu_symbolic* symbolic;
     klu_numeric* numeric;
     klu_common common;
+
+private:
+    // values of the last full factorization, kept to compute its reciprocal pivot growth only if a refactorization
+    // reuses its pivot order: klu_rgrowth needs them with the factors, which the first refactorization overwrites
+    std::vector<double> _factorValues;
+
+    // reciprocal pivot growth of the last full factorization, negative until computed
+    double _factorRgrowth = -1.0;
 };
 
 std::string LUContext::error() const {
@@ -67,6 +80,49 @@ std::string LUContext::error() const {
         default: throw std::runtime_error("Unknown KLU status");
     }
 }
+
+void LUContext::factor(int* ap, int* ai, double* ax) {
+    // the reference of the previous factorization is dropped first, so that none is left if this one fails
+    _factorValues.clear();
+    _factorRgrowth = -1.0;
+    numeric = klu_factor(ap, ai, ax, symbolic, &common);
+    if (!numeric) {
+        throw std::runtime_error("klu_factor error " + error());
+    }
+    _factorValues.assign(ax, ax + ap[symbolic->n]);
+}
+
+// Reciprocal pivot growth of the last full factorization. It is only needed by the refactorizations reusing its pivot
+// order, so it is computed on the first call, which must happen before the first refactorization overwrites the
+// factors: factorizations which are not followed by a refactorization do not pay for it.
+// 0 is returned, which disables the relative guard as before it existed, if there is no valid factorization (the
+// last one failed, for instance on a singular matrix) or if the pattern does not have as many entries as the
+// factorized values (the pattern must not change between updates, and klu_rgrowth would read past the copy).
+double LUContext::factorRgrowth(int* ap, int* ai) {
+    if (!numeric || _factorValues.size() != static_cast<std::size_t>(ap[symbolic->n])) {
+        return 0.0;
+    }
+    if (_factorRgrowth < 0) {
+        if (klu_rgrowth(ap, ai, _factorValues.data(), symbolic, numeric, &common) == 0) {
+            throw std::runtime_error("klu_rgrowth error " + error());
+        }
+        _factorRgrowth = common.rgrowth;
+    }
+    return _factorRgrowth;
+}
+
+// A refactorization reuses the pivot order of the last full factorization, chosen by partial pivoting for other
+// values: a pivot can become tiny relative to its column while the matrix stays well conditioned, and the backward
+// error of the solves then grows like the unit roundoff divided by the reciprocal pivot growth (rgrowth). An absolute
+// rgrowth threshold cannot catch it on all matrices, because the rgrowth of an accurate factorization depends on the
+// matrix (below 1e-4 on some load flow Jacobians), so a refactorization is also rejected if its rgrowth falls below
+// this ratio of the rgrowth of the full factorization that chose the pivot order, that is if it can lose more than
+// one digit compared to that factorization. On the IEEE 14-bus Jacobians of the tests, rgrowth falls from 8.2e-3 to
+// 1.6e-9 along Newton-Raphson iterations and the backward error rises from 1e-15 to more than 1e-8.
+// The ratio is empirical and may need tuning: it rejects about 5% of the refactorizations of IEEE 14 to 300-bus N-1
+// sensitivity analyses (2% with 1e-2, which misses refactorizations with a backward error of 5e-10 on a 6515-bus
+// network).
+const double MIN_REFACTOR_RGROWTH_RATIO = 1e-1;
 
 class LUContextManager {
 public:
@@ -141,10 +197,7 @@ JNIEXPORT void JNICALL Java_com_powsybl_math_matrix_SparseLUDecomposition_init(J
         if (!context.symbolic) {
             throw std::runtime_error("klu_analyze error " + context.error());
         }
-        context.numeric = klu_factor(ap.get(), ai.get(), ax.get(), context.symbolic, &context.common);
-        if (!context.numeric) {
-            throw std::runtime_error("klu_factor error " + context.error());
-        }
+        context.factor(ap.get(), ai.get(), ax.get());
     } catch (const std::exception& e) {
         powsybl::jni::throwMatrixException(env, e.what());
     } catch (...) {
@@ -169,28 +222,31 @@ JNIEXPORT jdouble JNICALL Java_com_powsybl_math_matrix_SparseLUDecomposition_upd
         // a refactorization is only attempted if a rgrowth threshold is given, and it might fail (for instance
         // because of a zero pivot with the previous pivot order) even if the matrix could be factorized from scratch
         bool refactored = false;
+        double factorRgrowth = 0.0;
         if (rgrowthThreshold > 0) {
+            // computed before klu_refactor overwrites the factors of the last full factorization
+            factorRgrowth = context.factorRgrowth(ap.get(), ai.get());
             int ok = klu_refactor(ap.get(), ai.get(), ax.get(), context.symbolic, context.numeric, &context.common);
             refactored = ok != 0;
         }
+        double rgrowth = 0.0;
         if (refactored) {
             int ok = klu_rgrowth(ap.get(), ai.get(), ax.get(), context.symbolic, context.numeric, &context.common);
             if (ok == 0) {
                 throw std::runtime_error("klu_rgrowth error " + context.error());
             }
+            rgrowth = context.common.rgrowth;
         }
-        // if there is no valid refactorization or if rgrowth is too small we have to do a whole factorization
-        if (!refactored || context.common.rgrowth < rgrowthThreshold) {
+        // if there is no valid refactorization or if rgrowth is too small, in absolute terms or relative to the full
+        // factorization that chose the pivot order, we have to do a whole factorization
+        if (!refactored || rgrowth < rgrowthThreshold || rgrowth < MIN_REFACTOR_RGROWTH_RATIO * factorRgrowth) {
             if (klu_free_numeric(&context.numeric, &context.common) == 0) {
                 throw std::runtime_error("klu_free_numeric error " + context.error());
             }
-            context.numeric = klu_factor(ap.get(), ai.get(), ax.get(), context.symbolic, &context.common);
-            if (!context.numeric) {
-                throw std::runtime_error("klu_factor error " + context.error());
-            }
+            context.factor(ap.get(), ai.get(), ax.get());
         }
         // rgrowth is only meaningful for a refactorization, 0 is returned otherwise
-        return refactored ? context.common.rgrowth : 0.0;
+        return rgrowth;
     } catch (const std::exception& e) {
         powsybl::jni::throwMatrixException(env, e.what());
     } catch (...) {
